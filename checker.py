@@ -1,5 +1,5 @@
 """Exact 2nd-Order Dyson Operator-Norm Continuum SU(2) Slice-Selective Spin-Control Certifier
-for OpenRSI-Physics / Physics Commons (`submit-newly-posed-problem.yml` + `checker-author`).
+for the Physics Commons SU(2) slice-selective pulse problem.
 
 Verifies a piecewise-constant complex RF control pulse Omega(t) = Omega_x(t) + i*Omega_y(t)
 on N uniform slices of width dt = T / N against continuous-time rotating-frame Bloch / SU(2)
@@ -8,7 +8,7 @@ dynamics:
 with:
     1. Peak amplitude limit: |Omega_k| <= Omega_max (normalized Omega_max = 1.0)
     2. Slew-rate limit: |Omega_{k+1} - Omega_k| <= S_max * dt
-    3. Zero boundary ramps: Omega_0 = Omega_{N-1} = 0
+    3. Zero end slices: Omega_0 = Omega_{N-1} = 0 (exact)
     4. Continuous 2D Passband universal SU(2) gate certification over
        B_pass = [-Delta_pass, +Delta_pass] x [1 - lam_delta, 1 + lam_delta]:
            inf_{(Delta, lam) in B_pass} F_gate(U(T; Delta, lam), U_target) >= 1 - eps_pass,
@@ -20,16 +20,28 @@ with:
        where F_z(U) = |U_00| = sqrt(q_0^2 + q_3^2) (exact longitudinal z-axis return, suppressing
        out-of-slice transverse excitation |M_xy| = 2 * sqrt((q_1^2+q_2^2)*(q_0^2+q_3^2))).
 
-Both passband and dual-stopband certificates are evaluated in IEEE-754 float64 via adaptive
-2x2 branch-and-bound with 2nd-order Dyson interaction-picture operator-norm Taylor bounds
-(subtracting a 1e-10 numerical safety allowance from the lower bound):
-    |f(c + d) - (f(c) + d_Delta * df/dDelta(c) + d_lam * df/dlam(c))|
-        <= 0.5 * (L_Delta * |d_Delta| + L_lam * |d_lam|)^2,
-where L_Delta = T / 2 and L_lam = 0.5 * sum_k |Omega_k| * dt.
+Both certificates use adaptive branch-and-bound over (Delta, lam) cells. The interaction-picture
+propagator is unitary, so the second-order Taylor remainder of U satisfies
+    ||R_2||_op <= 0.5 * (L_Delta * h_Delta + L_lam * h_lam)^2,
+where L_Delta = T / 2, L_lam = 0.5 * sum_k |Omega_k| * dt, and h_* are the cell half-widths.
+Projecting onto the cell-centre direction gives the one-sided lower bound on a cell
+    F(c + d) >= F(c) - |dF/dDelta(c)| h_Delta - |dF/dlam(c)| h_lam
+                - 0.5 * (L_Delta * h_Delta + L_lam * h_lam)^2,
+with exact analytic first derivatives at the cell centre. The bound is rigorous in exact
+arithmetic; it is evaluated in IEEE-754 float64 with a 1e-10 safety allowance subtracted from
+each cell lower bound (no interval arithmetic).
+
+spec.json is pinned by SHA-256 (SPEC_SHA256 below); --pulse and --frontier refuse any other spec.
 """
 from __future__ import annotations
 
+import hashlib
+import json
+from pathlib import Path
+
 import numpy as np
+
+SPEC_SHA256 = "472a5bc1dbdc98d1386d832924014405bfd09b2b40809dee2649280efd4a1015"
 
 
 def _qmul(p: np.ndarray, q: np.ndarray) -> np.ndarray:
@@ -167,9 +179,10 @@ def _certify_box(
     h_l = np.full_like(c_l, dl0)
 
     min_center_f = 1.0
+    min_certified_lb = 1.0
     worst_point = (0.5 * (d_lo + d_hi), 0.5 * (l_lo + l_hi))
     worst_candidates = []
-    certified = True
+    certified = False
     total_evals = 0
 
     for depth in range(max_subdiv):
@@ -207,6 +220,8 @@ def _certify_box(
             certified = False
             break
         unresolved = lb < target_f
+        if np.any(~unresolved):
+            min_certified_lb = min(min_certified_lb, float(np.min(lb[~unresolved])))
         if not np.any(unresolved):
             certified = True
             break
@@ -225,6 +240,7 @@ def _certify_box(
     res = {
         "certified": bool(certified),
         "min_center_fidelity": round(min_center_f, 7),
+        "min_certified_lb": round(min_certified_lb, 7) if certified else None,
         "worst_point": [round(worst_point[0], 5), round(worst_point[1], 5)],
         "cells_evaluated": total_evals,
     }
@@ -295,7 +311,7 @@ def verify_pulse(
     end_err = float(max(amp[0], amp[-1]))
     energy = float(np.sum(amp * amp) * dt)
 
-    hw_ok = (max_amp <= omega_max + 1e-9) and (max_slew <= slew_max + 1e-7) and (end_err <= 1e-9)
+    hw_ok = (max_amp <= omega_max) and (max_slew <= slew_max) and (end_err == 0.0)
     L_delta = 0.5 * float(T)
     L_lam = 0.5 * float(np.sum(amp) * dt)
 
@@ -308,6 +324,7 @@ def verify_pulse(
     total_evals = pass_res["cells_evaluated"]
     stop_ok = True
     min_stop_f = 1.0
+    min_stop_lb = 1.0
     worst_stop_pt = [0.0, 1.0]
     stop_cands = []
 
@@ -322,6 +339,8 @@ def verify_pulse(
             total_evals += sr["cells_evaluated"]
             if not sr["certified"]:
                 stop_ok = False
+            elif sr["min_certified_lb"] is not None:
+                min_stop_lb = min(min_stop_lb, sr["min_certified_lb"])
             if sr["min_center_fidelity"] < min_stop_f:
                 min_stop_f = sr["min_center_fidelity"]
                 worst_stop_pt = sr["worst_point"]
@@ -339,9 +358,11 @@ def verify_pulse(
         "max_amp": round(max_amp, 6),
         "max_slew": round(max_slew, 6),
         "end_err": round(end_err, 9),
-        "min_center_fidelity": pass_res["min_center_fidelity"],
+        "min_sampled_pass_fidelity": pass_res["min_center_fidelity"],
+        "certified_pass_lb": pass_res["min_certified_lb"],
         "worst_point": pass_res["worst_point"],
-        "min_stop_fidelity": round(min_stop_f, 7),
+        "min_sampled_stop_fidelity": round(min_stop_f, 7),
+        "certified_stop_lb": round(min_stop_lb, 7) if stop_ok else None,
         "worst_stop_point": worst_stop_pt,
         "L_delta": round(L_delta, 4),
         "L_lam": round(L_lam, 4),
@@ -365,9 +386,11 @@ def _spec_kwargs(spec: dict) -> dict:
 
 
 def _verify_file(spec: dict, path, target: str | None = None) -> dict:
-    import json
-    rec = json.loads(open(path).read())
-    tgt = target or rec.get("target")
+    rec = json.loads(Path(path).read_text())
+    file_tgt = rec.get("target")
+    if target is not None and file_tgt is not None and target != file_tgt:
+        raise ValueError(f"target mismatch: expected {target!r}, file has {file_tgt!r}")
+    tgt = target or file_tgt
     if tgt not in ("rx90", "rx180"):
         raise ValueError("target must be rx90 or rx180")
     ox, oy, T = extract_pulse({tgt: rec}, tgt, int(spec.get("n_min", 16)), int(spec.get("n_max", 512)))
@@ -437,14 +460,32 @@ def _self_test() -> None:
 
 
 
+def improves_point(t_cand: float, e_cand: float, t_ref: float, e_ref: float, min_dt: float, min_de: float) -> bool:
+    """A candidate improves a reference point if it is at least min_de lower in E at no longer T,
+    or at least min_dt shorter in T at no higher E."""
+    return (t_cand <= t_ref and e_cand <= e_ref - min_de) or (t_cand <= t_ref - min_dt and e_cand <= e_ref)
+
+
+def _check_spec_hash(spec_path: Path) -> None:
+    digest = hashlib.sha256(spec_path.read_bytes()).hexdigest()
+    if digest != SPEC_SHA256:
+        print(f"FAIL spec.json: sha256 {digest} != pinned {SPEC_SHA256}")
+        raise SystemExit(1)
+
+
+def _load_summary(path: Path) -> dict:
+    summ = json.loads(path.read_text())
+    if summ.get("spec_sha256") != SPEC_SHA256:
+        print(f"FAIL {path.name}: spec_sha256 {summ.get('spec_sha256')} != pinned {SPEC_SHA256}")
+        raise SystemExit(1)
+    return summ
+
+
 if __name__ == "__main__":
     import argparse
-    import hashlib
-    import json
     import sys
-    from pathlib import Path
 
-    ap = argparse.ArgumentParser(description="Exact 2nd-order Dyson continuum SU(2) slice-selective pulse certifier")
+    ap = argparse.ArgumentParser(description="Continuum SU(2) slice-selective pulse certifier")
     ap.add_argument("--spec", type=Path, default=None, help="Path to spec.json")
     ap.add_argument("--pulse", type=Path, default=None, help="Waveform JSON {target,T,ox,oy}")
     ap.add_argument("--target", choices=["rx90", "rx180"], default=None)
@@ -457,35 +498,67 @@ if __name__ == "__main__":
         sys.exit(0)
     if args.spec is None:
         ap.error("--spec is required unless --self-test is given")
+    _check_spec_hash(args.spec)
     spec = json.loads(args.spec.read_text())
 
     if args.pulse is not None:
         ver = _verify_file(spec, args.pulse, args.target)
+        if args.frontier is None:
+            print(json.dumps(ver, indent=2))
+            sys.exit(0 if ver["continuum_certified"] else 1)
+        summ = _load_summary(args.frontier)
+        beaten = [
+            {"file": pt["file"], "T": pt["T"], "E": pt["E"]}
+            for pt in summ["points"]
+            if pt["target"] == ver["target"]
+            and improves_point(ver["duration_T"], ver["energy"], float(pt["T"]), float(pt["E"]),
+                               float(spec["min_delta_T"]), float(spec["min_delta_E"]))
+        ]
+        ver["improves_frontier"] = bool(beaten)
+        ver["improved_reference_points"] = beaten
         print(json.dumps(ver, indent=2))
-        sys.exit(0 if ver["continuum_certified"] else 1)
+        sys.exit(0 if (ver["continuum_certified"] and beaten) else 1)
 
     if args.frontier is not None:
-        summ = json.loads(args.frontier.read_text())
+        summ = _load_summary(args.frontier)
         base = args.frontier.parent
         ok = True
         per_target: dict[str, list] = {"rx90": [], "rx180": []}
         for pt in summ["points"]:
-            f = base / pt["file"]
-            digest = hashlib.sha256(f.read_bytes()).hexdigest()
-            if digest != pt["sha256"]:
-                print(f"FAIL {pt['file']}: sha256 mismatch"); ok = False; continue
-            ver = _verify_file(spec, f, pt["target"])
-            good = (bool(ver["hardware_ok"]) and bool(ver["continuum_certified"])
-                    and abs(ver["energy"] - pt["E"]) < 1e-6 and abs(ver["duration_T"] - pt["T"]) < 1e-6)
-            print(f"{'PASS' if good else 'FAIL'} {pt['file']}: T={ver['duration_T']} E={ver['energy']} "
-                  f"Fp={ver['min_center_fidelity']} Fs={ver['min_stop_fidelity']} cells={ver['cells_evaluated']}")
-            for key, live in (("N", "N"), ("max_amp", "max_amp"), ("max_slew", "max_slew"),
-                              ("min_center_fidelity", "min_center_fidelity"),
-                              ("min_stop_fidelity", "min_stop_fidelity")):
-                if key in pt and abs(float(pt[key]) - float(ver[live])) > 1e-6:
-                    print(f"FAIL {pt['file']}: summary {key}={pt[key]} != live {ver[live]}")
-                    good = False
-            ok &= good
+            name = pt.get("file", "<missing file field>")
+            if pt.get("target") not in per_target:
+                print(f"FAIL {name}: unknown target {pt.get('target')!r}"); ok = False; continue
+            f = base / name
+            if not f.is_file():
+                print(f"FAIL {name}: file not found"); ok = False; continue
+            if hashlib.sha256(f.read_bytes()).hexdigest() != pt["sha256"]:
+                print(f"FAIL {name}: sha256 mismatch"); ok = False; continue
+            try:
+                ver = _verify_file(spec, f, pt["target"])
+            except ValueError as exc:
+                print(f"FAIL {name}: {exc}"); ok = False; continue
+            problems = []
+            if not ver["hardware_ok"]:
+                problems.append("hardware limits violated")
+            if not ver["continuum_certified"]:
+                problems.append("not continuum-certified")
+            if int(pt["N"]) != ver["N"]:
+                problems.append(f"N {pt['N']} != {ver['N']}")
+            for key in ("max_amp", "max_slew"):
+                if abs(float(pt[key]) - float(ver[key])) > 1e-6:
+                    problems.append(f"{key} {pt[key]} != {ver[key]}")
+            if abs(float(pt["E"]) - ver["energy"]) > 1e-6:
+                problems.append(f"E {pt['E']} != {ver['energy']}")
+            if abs(float(pt["T"]) - ver["duration_T"]) > 1e-6:
+                problems.append(f"T {pt['T']} != {ver['duration_T']}")
+            for key in ("min_sampled_pass_fidelity", "min_sampled_stop_fidelity", "certified_pass_lb", "certified_stop_lb"):
+                if ver[key] is None or abs(float(pt[key]) - float(ver[key])) > 1e-7:
+                    problems.append(f"{key} {pt.get(key)} != {ver[key]}")
+            status = "PASS" if not problems else "FAIL"
+            print(f"{status} {name}: T={ver['duration_T']} E={ver['energy']} "
+                  f"Fp_lb={ver['certified_pass_lb']} Fs_lb={ver['certified_stop_lb']} cells={ver['cells_evaluated']}"
+                  + ("" if not problems else " :: " + "; ".join(problems)))
+            ok &= not problems
             per_target[pt["target"]].append((float(pt["T"]), float(pt["E"])))
         for tgt, pts in per_target.items():
             if len(pts) < 1:

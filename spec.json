@@ -11,5 +11,7 @@
   "n_max": 512,
   "safety_margin": 1e-10,
   "max_subdiv": 11,
-  "max_cells": 350000
+  "max_cells": 350000,
+  "min_delta_T": 0.5,
+  "min_delta_E": 0.1
 }
